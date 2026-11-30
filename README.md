@@ -32,6 +32,12 @@ These files are the working set behind a daily Claude Code setup, published afte
 - **Reviews that stop halfway.** The auditor agents carry long, numbered checklists (secure-coding patterns, WCAG 2.2 success criteria, completeness checks across 15+ languages and IaC tools), so a review covers the same ground every time and reports findings in a fixed, severity-ranked format.
 - **One model's blind spots.** The consult agents let Claude ask another frontier model for a second opinion, live web research or a security audit, while Claude stays the one that writes and commits the code.
 
+**One file per topic or role.** The goal of this repo is single-file context: every agent, skill and context guide is one self-contained, agent-optimized Markdown file holding everything an agent needs for that domain, so you point your agent at one file rather than a folder of docs. [`security-auditor.md`](agents/security-auditor.md) is everything for a security review, [`accessibility-auditor.md`](agents/accessibility-auditor.md) everything for WCAG work, and [`MCP.md`](context/mcp/MCP.md) everything for MCP: point your agent at `MCP.md` to build an MCP server, client, auth flow or extension. The conventions:
+
+- **One file per topic or role**, not a hub of linked sub-files. Long files are organized with a table of contents and stable anchors.
+- **Context guides open with a start-here router**: a "How to use this file" block (what it covers, the target version, a last-verified date) and a task → section table.
+- **Verified against official sources.** Claims link to the spec or vendor docs they came from; anything unverified is marked as such.
+
 Each agent is a single Markdown file with YAML frontmatter (`name`, `description`, `model`, `color`) followed by its system prompt. The `description` decides when Claude Code calls the agent, and each one includes `<example>` blocks of real trigger phrases.
 
 ## Quick Install
@@ -49,7 +55,7 @@ Restart Claude Code, then run `/agents` to confirm they loaded. `cp` overwrites 
 
 ### Auditor Agents
 
-Run these after a change, or ask for one by name. Each reports findings only; Claude makes the fixes.
+Run these after a change, or ask for one by name. Each is one self-contained file carrying the full checklist for its domain, and reports findings only; Claude makes the fixes.
 
 | Agent | What it does | Triggers on |
 |-------|--------------|-------------|
@@ -79,13 +85,15 @@ How the consult agents behave:
 |-------|--------------|
 | [`documenting-project-context`](skills/documenting-project-context/SKILL.md) | Keeps a project's `CLAUDE.md` short and useful across sessions: what belongs there and what goes in path-scoped rules, skills, hooks or `docs/` files, plus compression rules, structure templates, and good and bad examples. Triggers on "update CLAUDE.md", "document this", or when a correction would otherwise be repeated next session. |
 
+The skills here follow the [Agent Skills](https://agentskills.io/specification) format, so an MCP server can also serve them to any client through the [Skills over MCP extension](https://modelcontextprotocol.io/extensions/skills/overview) (`io.modelcontextprotocol/skills`, Beta): for example FastMCP 4.2+'s experimental `SkillsDirectoryProvider` pointed at `skills/`. Hosts verify each file's SHA-256 digest before loading, and per the spec they need your approval before a skill's `allowed-tools` take effect. See section 15.4 of the [MCP guide](context/mcp/MCP.md#154-skills-over-mcp-iomodelcontextprotocolskills).
+
 ### Context Guides
 
-Long-form references to load into a session, or to read when building your own.
+Long-form references to load into a session, or to read when building your own. Each guide is the single file to point an agent at for its topic: it opens with a start-here task router and a "How to use this file" block (coverage, target version, last-verified date), and its claims link to official sources.
 
 | Guide | Size | Covers |
 |-------|------|--------|
-| [Creating Agent Skills](context/creating-a-new-skill/SKILL.md) | ~2,400 lines | The [agentskills.io](https://agentskills.io) open standard, Claude Code skill structure, YAML frontmatter fields, invocation control, string substitutions, dynamic context injection, progressive disclosure, security and cross-tool compatibility |
+| [Creating Agent Skills](context/creating-a-new-skill/SKILL.md) | ~2,900 lines | One file to point an agent at for any Agent Skills work, opening with a task router. Planning (use cases, categories, success criteria), the [agentskills.io](https://agentskills.io) standard and Claude Code's superset of YAML frontmatter fields, descriptions that trigger, progressive disclosure, what belongs in scripts vs. instructions (deterministic engine plus checked model judgment), Skills + MCP patterns, invocation control, substitutions and dynamic context injection, claude.ai / API / Agent SDK / Managed Agents differences, testing with the skill-creator eval and description-optimization loops, packaging and versioning, enterprise vetting, troubleshooting and a ship checklist |
 | [MCP Development Guide](context/mcp/MCP.md) | ~4,250 lines | One file to point a coding agent at for any MCP work, opening with a task router. Python servers and clients on protocol `2026-07-28` and the official SDK v2 (`MCPServer`) or FastMCP: the stateless design, `server/discover`, Streamable HTTP and stdio, subscriptions, multi round-trip requests, caching, error codes; OAuth 2.1 plus the client-credentials and enterprise-managed (ID-JAG) auth extensions; the Tasks, Apps, Events, Skills and Server Cards extensions, and file uploads and downloads as Claude connectors ship them; how Claude Code behaves as a host (task polling, elicitation modes, MCP skills); the spec's security attack catalog; Registry publishing; testing; and a legacy appendix |
 
 ### Helper Scripts
