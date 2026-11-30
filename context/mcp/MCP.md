@@ -1,7 +1,7 @@
 # MCP Development Guide (Server & Client)
 
 > By: Ventz Petkov <ventz@vpetkov.net>
-> Last updated: 2026-07-31
+> Last updated: 2026-11-30
 
 
 ## Purpose
@@ -9,9 +9,11 @@
 Single source of truth for building MCP (Model Context Protocol) **servers** and **clients** in Python. Covers:
 
 - **Protocol spec**: `2026-07-28` (latest finalized version)
-- **Official Python SDK (`mcp`) v2** — the reference implementation, natively `2026-07-28` (stable `2.0.0`)
-- **PrefectHQ FastMCP** — the batteries-included framework (stable `3.4.5`, beta `4.0.0b1`)
-- Transport, MRTR, subscriptions, auth, extensions, deployment, security, and testing
+- **Official Python SDK (`mcp`) v2** — the reference implementation, natively `2026-07-28` (`2.3.0` current; samples verified on `2.0.0`)
+- **PrefectHQ FastMCP** — the batteries-included framework (`4.2.4` current; samples verified on `3.4.5` / `4.0.0b1`)
+- Transport, MRTR, subscriptions, auth (core + client-credentials + enterprise-managed),
+  extensions (Tasks, Apps, Events, Skills, Server Cards), security, deployment, Registry
+  publishing, and testing
 
 > **Read this first.** `2026-07-28` is a **hard break**, not an increment. Sessions, the
 > `initialize` handshake, `ping`, the HTTP `GET` stream, SSE resumability, and *all*
@@ -21,8 +23,47 @@ Single source of truth for building MCP (Model Context Protocol) **servers** and
 
 ---
 
+## 0. Start Here — Task Router
+
+**How to use this file (for agents).** One self-contained brief for building anything MCP in
+Python: servers, clients/hosts, transports, auth (core + extensions), every official extension,
+security, testing, publishing, and migration. Targets protocol **`2026-07-28`** (current; the
+`draft` revision only bumps the CIMD reference to `-03` and restores some `_meta` fields so far).
+Last verified against modelcontextprotocol.io and the `ext-*` repos on **2026-11-21**. Normative
+order when sources disagree: `schema.ts` → spec pages → extension specs in `ext-*` repos → docs
+pages → this file. Every section links its source; follow the link before relying on an edge case.
+
+**Versions (2026-11-21):** PyPI `mcp` **2.3.0**, `fastmcp` **4.2.4**. Code samples were verified
+against `mcp` 2.0.0 and FastMCP 3.4.5/4.0.0b1 (2026-07-31); newer releases are additive as far as
+checked, but re-run §23 tests after upgrading.
+
+| I need to… | Read, in order | Verify with |
+|---|---|---|
+| Build a server (default path) | §1 → §2 → §3 → §10 → §20 → §21 → §25 | §23 (in-memory tests, curl, Inspector) |
+| Build a server with FastMCP | §1 → §13 → §10 (concepts) → §25 | §23 |
+| Build a client / host | §2 → §3 → §11 → §11.7 → §6 → §7 → §25 "Client features" | §23.1 |
+| Pick or implement a transport | §4 (Streamable HTTP, default) · §5 (stdio) | §23.2 |
+| Push changes to clients while connected | §6 (`subscriptions/listen`) | §23 |
+| Ask the user / LLM mid-request | §7 (MRTR) | §23.1 |
+| Add user OAuth to a server | §16.1–16.6 → §21.6 | §23.3 (Inspector auth) |
+| Machine-to-machine auth | §16.8 | — |
+| Enterprise SSO / IdP-governed access | §16.9 | — |
+| Long-running work | §15.1 Tasks | — |
+| React to upstream events (webhooks, polling, push) | §15.3 Events | — |
+| Serve Agent Skills over MCP | §15.4 Skills | — |
+| Accept or return files in a Claude connector | §15.8 Files → §7 → §16 | §15.8 curl tests |
+| Target Claude Code / claude.ai as the host (tasks, skills, elicitation) | §15.9 | `/mcp`, `claude --debug=mcp` |
+| Inline interactive UI | §15.2 MCP Apps | — |
+| Pre-connection discovery / publish | §15.5 Server Cards · §22.5 Registry | `mcp-publisher validate` |
+| Harden / review security | §21 (all), §16.3, §2.4–2.5 | §25 checklist |
+| Deploy | §22 | §22.1 Host allowlist |
+| Migrate from `2025-11-25` | §2.2 → Appendix A → Appendix B → §10.12 / §13.2 | §23.2 negative cases |
+
+---
+
 ## Table of Contents
 
+0. [Start Here — Task Router](#0-start-here--task-router)
 1. [Library Landscape](#1-library-landscape)
 2. [Protocol Overview](#2-protocol-overview)
 3. [Request Lifecycle & `server/discover`](#3-request-lifecycle--serverdiscover)
@@ -62,7 +103,7 @@ closed most of the gap that used to make FastMCP the obvious choice.
 | | **Official Python SDK (`mcp`) v2** | **PrefectHQ FastMCP** |
 |---|---|---|
 | PyPI package | `mcp` (CLI extras: `mcp[cli]`), types in `mcp-types` | `fastmcp` |
-| Latest | **`2.0.0` stable** | `3.4.5` stable / `4.0.0b1` beta |
+| Latest | **`2.3.0`** (2026-11-21; guide verified on `2.0.0`) | `4.2.4` (2026-11-21; guide verified on `3.4.5` / `4.0.0b1`) |
 | Protocol | `2026-07-28` native, serves legacy clients on the same app | 3.x = handshake era only; **4.0 beta** = `2026-07-28` |
 | High-level class | `from mcp.server import MCPServer` | `from fastmcp import FastMCP` |
 | Maintained by | Anthropic + MCP working group | Jeremiah Lowin / Prefect |
@@ -71,7 +112,7 @@ closed most of the gap that used to make FastMCP the obvious choice.
 | Composition | Not provided | `mount()`, `create_proxy()`, `from_openapi()`, `from_fastapi()` |
 | Dependency injection | `Resolve()`, `Context`, `Elicit`/`Sample`/`ListRoots` | Full DI (`Depends`, `CurrentContext`, `TokenClaim`, …) |
 | OpenTelemetry | Built in as a default middleware | Built in (zero-config) |
-| Extensions | Tasks, MCP Apps | Native extension API, tasks extension |
+| Extensions | Extension API; client-credentials + ID-JAG auth providers; Skills on `main` only (unreleased as of 2.3.0) | Native extension API; Tasks; Apps; Skills (4.2+, experimental); ID-JAG acceptance (beta) |
 | Python | ≥ 3.10 | ≥ 3.10 |
 
 > **The `FastMCP` → `MCPServer` rename is real.** Earlier editions of this guide said it hadn't
@@ -123,7 +164,8 @@ MCP uses **JSON-RPC 2.0** over HTTP or stdio. All messages MUST be UTF-8.
 **Server primitives**: Tools, Resources, Prompts.
 **Client primitives**: Elicitation (Sampling and Roots are *deprecated*).
 **Utilities**: Progress, Cancellation, Completion, Caching, Pagination, Logging *(deprecated)*.
-**Extensions** (opt-in, negotiated): Tasks, MCP Apps, Skills over MCP.
+**Extensions** (opt-in, negotiated; [§15](#15-extensions)): Tasks, MCP Apps, Events, Skills over
+MCP, Server Cards, and the auth extensions (client credentials, enterprise-managed).
 
 ### 2.1 MCP is now a stateless protocol
 
@@ -266,6 +308,32 @@ label is `modelcontextprotocol` or `mcp` is reserved (`io.modelcontextprotocol/`
   SHOULD be rejected, not treated as permissive.
 - Bound composition keywords (`anyOf`/`oneOf`/`allOf`/`if`/`then`/`else`, `$defs`) — max depth,
   subschema count, or a per-validation time budget. An unbounded validator is a DoS vector.
+- **Composition pitfall** (schema doc note, Nov 2026): type constraints placed *inside* `oneOf`
+  branches are skipped for the branch that fails, so a mistyped value can still validate. Put
+  `properties` (with types) at the schema root and use `oneOf` only for the exclusivity assertion;
+  clients that build parameter lists from root `properties` then also see the arguments.
+
+### 2.6 Naming and elicitation-schema rules
+
+Sources: [Tools § Tool Names](https://modelcontextprotocol.io/specification/2026-07-28/server/tools) ·
+[Elicitation § Requested Schema](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation).
+
+- **Tool names** SHOULD be 1–128 chars, case-sensitive, only `A-Z a-z 0-9 _ - .`, no spaces or
+  commas, unique within a server (`getUser`, `DATA_EXPORT_v2`, `admin.tools.list`). Hosts that
+  aggregate servers SHOULD disambiguate collisions, e.g. by prefixing a server id.
+- **Form elicitation `requestedSchema`** is a *flat object of primitives* only — no nesting, no
+  arrays of objects:
+  - string: `minLength`, `maxLength`, `format` ∈ `email`, `uri`, `date`, `date-time`
+  - number / integer: `minimum`, `maximum`
+  - boolean
+  - single-select enum: `enum: [...]`, or titled `oneOf: [{const, title}, …]`
+  - multi-select: `type: "array"` with `items.enum` or titled `items.anyOf: [{const, title}]`,
+    optional `minItems`/`maxItems`
+  - every type may carry `title`, `description`, `default` (clients that support defaults SHOULD
+    pre-fill).
+- **Responses:** `action` ∈ `accept` (form: `content` matches the schema; URL mode: no
+  `content`), `decline`, `cancel`. Handle all three distinctly. Servers **MUST NOT** use form mode
+  for sensitive information (secrets, credentials) — use URL mode (§7).
 
 ---
 
@@ -725,6 +793,7 @@ Every leg is an ordinary client→server request. Nothing flows the other way, e
 whose params are `ElicitRequestURLParams`. There is no separate completion notification and no
 `elicitationId` any more (both removed in this revision); the client learns the outcome by retrying,
 and a server that must correlate across retries encodes its own identifier in `requestState`.
+Which modes Claude Code declares, and its URL-length cap: [§15.9](#159-claude-as-a-host).
 
 ### 7.2 `requestState` is client-supplied input
 
@@ -1536,6 +1605,21 @@ live when the block starts. Each typed event is a **cue to refetch**, never a pa
 > implement them, and on the `2026-07-28` wire those verbs don't exist — the request answers
 > `-32601`.
 
+### 11.7 Host-scale patterns (many servers, many tools)
+
+Source: [Client Best Practices](https://modelcontextprotocol.io/docs/2026-07-28/develop/clients/client-best-practices).
+- **Progressive tool discovery.** Still call `tools/list`, but don't inject every definition into
+  the model's context. Expose a small `search_tools`-style meta-tool (keyword/BM25, embeddings, a
+  small subagent, or hybrid), then load the full schema of only the chosen tool. Switch on when
+  definitions exceed a threshold of the context window (the page suggests 1–5%). Provider-native
+  tool search works too.
+- **Dynamic server management.** Keep a registry of configured servers with short descriptions;
+  connect (`server/discover` → `tools/list`) only when needed, disconnect when done.
+- **Programmatic tool calling / code mode.** Let the model write code that calls tools inside a
+  sandbox instead of one tool call per turn; the page covers sandbox choice and its security
+  considerations.
+- Cache list results using `ttlMs`/`cacheScope` (§9) and keep tool order stable to help prompt caching.
+
 ---
 
 ## 12. Low-Level Server API
@@ -1965,32 +2049,79 @@ Each extension defines its settings schema; `{}` means "supported, no settings".
 supports an extension and the other doesn't, the supporting party **MUST** either fall back to core
 behavior or reject with an appropriate error. Extensions **SHOULD** document their fallback.
 
+### 15.0 Extension map (checked 2026-11-21)
+
+Source: [Extensions overview](https://modelcontextprotocol.io/extensions/overview) and the
+[client matrix](https://modelcontextprotocol.io/extensions/client-matrix). Stages: **Experimental**
+(anything can change) → **Beta** (Extensions Track SEP; breaking changes rare and documented) →
+**Stable** (second SEP, two interoperating implementations plus a conformance scenario; frozen per
+core revision under `specification/stable/<name>/<revision>/`). Extensions are **always off by
+default** and need opt-in on both sides. A Beta/Experimental extension that breaks adds or bumps a
+`revision` string in its settings object; a peer that sees a `revision` it doesn't know should not
+enable the extension.
+
+| Extension | Identifier | Stage | Repo / SEP | Guide |
+|---|---|---|---|---|
+| Tasks | `io.modelcontextprotocol/tasks` | Beta, destined for core | `ext-tasks` · SEP-2663 | [§15.1](#151-tasks-iomodelcontextprotocoltasks) |
+| MCP Apps | `io.modelcontextprotocol/ui` | Stable | `ext-apps` | [§15.2](#152-mcp-apps-iomodelcontextprotocolui) |
+| Events | `io.modelcontextprotocol/events` | Beta (SEP Final) | `ext-events` · SEP-3415 | [§15.3](#153-events-iomodelcontextprotocolevents) |
+| Skills over MCP | `io.modelcontextprotocol/skills` | Beta (SEP Final) | `ext-skills` · SEP-2640 | [§15.4](#154-skills-over-mcp-iomodelcontextprotocolskills) |
+| Server Cards | (HTTP document, not a capability) | Beta per the site (repo README still says Experimental) | `ext-server-card` · SEP-2127 | [§15.5](#155-server-cards-pre-connection-discovery) |
+| OAuth Client Credentials | `io.modelcontextprotocol/oauth-client-credentials` | Stable | `ext-auth` · SEP-1046 | [§16.8](#168-oauth-client-credentials-extension-machine-to-machine) |
+| Enterprise-Managed Authorization | `io.modelcontextprotocol/enterprise-managed-authorization` | Stable | `ext-auth` · SEP-990 | [§16.9](#169-enterprise-managed-authorization-extension-id-jag) |
+| File Uploads and Downloads | `io.modelcontextprotocol/files` | Experimental (Claude connectors: beta) | `experimental-ext-file-uploads` | [§15.8](#158-file-uploads-and-downloads-iomodelcontextprotocolfiles) |
+
+**Negotiation is the same for all of them:** the server lists the identifier under
+`capabilities.extensions` in its `server/discover` result; the client lists it under
+`extensions` inside `_meta["io.modelcontextprotocol/clientCapabilities"]` on **each request**. A
+client MUST NOT send an extension's methods to a server that didn't advertise it; a server that
+doesn't implement them answers `-32601`.
+
 ### 15.1 Tasks (`io.modelcontextprotocol/tasks`)
 
-Tasks moved **out of the core protocol** in this revision (SEP-2663). The redesigned extension:
+Source: [Tasks overview](https://modelcontextprotocol.io/extensions/tasks/overview) ·
+[ext-tasks spec](https://github.com/modelcontextprotocol/ext-tasks). Tasks is an **extension**, not
+a core feature, in `2026-07-28` (SEP-2663 moved it out of core; the experimental core Tasks of
+`2025-11-25` is gone). The site lists it as "Beta, to Core": it is expected to be promoted into a
+future core revision, so treat the wire shape below as Beta.
 
-- Replaces the blocking `tasks/result` with polling via **`tasks/get`**.
-- Adds **`tasks/update`** for client→server input mid-flight.
-- **Removes `tasks/list`.**
-- Lets servers return task handles **unsolicited** — no per-request opt-in.
+Changes vs the `2025-11-25` core Tasks: blocking `tasks/result` → polling `tasks/get`; new
+`tasks/update` for mid-flight input; `tasks/list` removed; the server decides **per request** whether
+to return a task (no per-tool or per-request opt-in beyond the extension capability).
 
-Flow: the client advertises `io.modelcontextprotocol/tasks` in its per-request capabilities and the
-server advertises it in `server/discover`. When the server decides a request is long-running it
-returns a **`CreateTaskResult`** (`resultType: "task"`) with a `taskId`, initial status, TTL, and a
-suggested polling interval — created durably *before* the response is sent. The client polls
-`tasks/get`; terminal states carry the final result or error.
+| Step | Wire |
+|---|---|
+| Negotiate | Client: `io.modelcontextprotocol/tasks` in per-request `clientCapabilities.extensions`. Server: same key in `server/discover`. |
+| Create | Server answers a supported request (e.g. `tools/call`) with `CreateTaskResult`, `resultType: "task"`, carrying a `Task` with `taskId`, initial status, `ttlMs`, `pollIntervalMs`. The task is durably created **before** the response is sent. |
+| Poll | `tasks/get {taskId}` → current state; terminal states carry `result` (completed) or `error` (failed). Respect `pollIntervalMs`. |
+| Input | Status `input_required` → `tasks/get` result includes an `inputRequests` map (elicitations or other server requests). Answer with `tasks/update {taskId, inputResponses}` keyed to those requests; server acks with an empty result and ignores unknown or already-satisfied keys. |
+| Cancel | `tasks/cancel {taskId}` → empty result. **Cooperative**: the task may still finish `completed`/`failed`. |
+| Push (optional) | `notifications/tasks` carrying the full task state, delivered on `subscriptions/listen` if the client opts in. Polling stays the default. |
 
-Statuses: `working`, `input_required`, `completed`, `failed`, `cancelled`. A task needing input moves
-to `input_required` and surfaces the request; the client answers with `tasks/update` — no second
-connection and no unsolicited server→client message.
+Statuses: `working`, `input_required`, `completed`, `failed`, `cancelled`. The last three are
+terminal and never change again.
+
+**Server checklist:** advertise the capability · never return a task to a client that didn't
+declare it on that request · persist the task before answering · serve `tasks/get`,
+`tasks/update`, `tasks/cancel` · put the original request's result, unchanged, in `result`.
+**Client checklist:** handle both result shapes for every supported request · persist `taskId`s
+durably so polling survives a restart · surface `inputRequests` to the user or model · stop at a
+terminal status.
 
 Why not just block: connection and intermediary timeouts, crash resilience (a task id is a durable
 handle you can resume polling with after a restart), progress visibility, and mid-flight interaction.
 
 On FastMCP 4 this is `mcp.add_extension(TasksExtension())` plus `@mcp.tool(task=True)` — **tools
-only** now ([§13.2](#132-upgrading-3--4-what-actually-breaks)).
+only** now ([§13.2](#132-upgrading-3--4-what-actually-breaks)). Client side:
+[FastMCP background tasks](https://gofastmcp.com/docs/clients/tasks.md).
+
+How Claude Code gates, polls and reports tasks (and what it never calls): [§15.9](#159-claude-as-a-host).
 
 ### 15.2 MCP Apps (`io.modelcontextprotocol/ui`)
+
+Stage: **Stable**. Source: [Apps overview](https://modelcontextprotocol.io/extensions/apps/overview) ·
+[build guide](https://modelcontextprotocol.io/extensions/apps/build) ·
+[ext-apps](https://github.com/modelcontextprotocol/ext-apps).
 
 Servers return interactive HTML (charts, forms, dashboards) rendered inline in the conversation.
 A tool declares `_meta.ui.resourceUri` pointing at a `ui://` resource; the host can preload it
@@ -2003,16 +2134,531 @@ one — **sandboxing**: apps run in a host-controlled iframe that cannot reach t
 cookies, or escape its container, which is what makes it safe for a host to render a third-party
 app at all.
 
-### 15.3 Others
+FastMCP ships an Apps layer (`FastMCPApp`, prebuilt approval/choice/form/file-upload providers):
+[gofastmcp.com/docs/apps/overview](https://gofastmcp.com/docs/apps/overview.md).
 
-- **Skills over MCP** — rich, structured instructions for agent workflows, discovered and consumed
-  through MCP.
-- **Auth extensions** (`ext-auth`): OAuth Client Credentials (machine-to-machine),
-  Enterprise-Managed Authorization (centralized access control).
+### 15.3 Events (`io.modelcontextprotocol/events`)
+
+Stage: **Beta** (SEP-3415 Final). Requires protocol `2026-07-28`+ (it relies on per-request client
+capabilities, `server/discover` and `subscriptions/listen`). Sources:
+[Events overview](https://modelcontextprotocol.io/extensions/events/overview) ·
+[normative spec](https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx) ·
+[SEP-3415](https://modelcontextprotocol.io/seps/3415-events-extension).
+
+**What it's for:** let an agent react to things that happen upstream (a new email, a repo push, a
+P1 incident, a payment) **with nobody asking** — unattended agents, filtered streams. Core
+`list_changed`/`resources/updated` notifications can't do this: no arguments, no payload, only on a
+live `subscriptions/listen` stream, no cursor to resume after a gap.
+
+**Model.** The server lists event *types*; the client subscribes with `(name, arguments)` and
+receives *occurrences*. Each event type offers any non-empty subset of three delivery modes; none
+is mandatory; the client SDK picks one it can use (typically webhook if it has a callback endpoint,
+then push, then poll).
+
+| Mode | Method | Server state | Good fit |
+|---|---|---|---|
+| Poll | `events/poll` | None required | Stateless/serverless servers, simple clients |
+| Push | `events/stream` (long-lived request) | Lives for the request | stdio servers, clients that stay connected |
+| Webhook | `events/subscribe` / `events/unsubscribe` | Subscription with a TTL | Remote servers, clients that can't hold a connection |
+
+**Capability.** Server `server/discover`:
+`"extensions": {"io.modelcontextprotocol/events": {"listChanged": true}}` (`listChanged` optional,
+default `false`; `{}` = supported, no list-change notifications). Client: the same key with `{}` in
+per-request `clientCapabilities.extensions`.
+
+**`events/list`** (paginated, `cursor`/`nextCursor` like `tools/list`) returns
+`events: [{name, description, delivery: ["poll"|"push"|"webhook", …], inputSchema, payloadSchema, _meta?}]`.
+`inputSchema` describes subscription arguments (filters, transforms, config); `payloadSchema`
+describes `data`. Properties MAY carry `x-mcp-header` exactly as on tools (§4.4).
+If types change at runtime and `listChanged: true`, the server sends
+`notifications/events/list_changed` — only on a `subscriptions/listen` stream whose filter set
+`eventsListChanged: true` (echoed in `notifications/subscriptions/acknowledged` if honored).
+
+**Occurrence** (poll `events[]` entry, push `notifications/events/event` params, webhook body):
+
+```json
+{"eventId": "evt_001", "name": "email.received", "timestamp": "2026-02-19T15:30:00Z",
+ "data": {"messageId": "msg_xyz", "from": "a@example.com", "subject": "MCP spec review"},
+ "cursor": "historyId_99842"}
+```
+
+`eventId`, `name`, `timestamp` (ISO 8601), `data` are required; `cursor` is push/webhook only (poll
+carries it at the response level) and is `null` for types with no replay; `_meta` optional. Use the
+upstream's stable id (Stripe `evt_*`, GitHub delivery GUID, Gmail message id) as `eventId`.
+
+**Poll.** `events/poll {name, arguments, cursor, maxAgeMs?, maxEvents?}` →
+`{resultType:"complete", events, cursor, truncated, hasMore, nextPollMs}`. `cursor: null` in the
+request = "start from now" (returns no events, a fresh cursor). `hasMore: true` → poll again
+immediately; else wait `nextPollMs` (clients SHOULD floor it, default 1000 ms). One subscription per
+request; errors are JSON-RPC errors, never partial success.
+
+**Push.** `events/stream {name, arguments, cursor, maxAgeMs?, heartbeatMs?}` stays open. Server
+sends `notifications/events/active {cursor, truncated, heartbeatMs}` first, then
+`notifications/events/event`, transient `notifications/events/error` (stream stays open),
+`notifications/events/heartbeat {cursor}` (MUST be sent; 30 s recommended default; it advances the
+cursor), and `notifications/events/terminated` to end it. Every message carries the request id in
+`params._meta["io.modelcontextprotocol/subscriptionId"]` (demultiplex on stdio). Treat 3× missed
+`heartbeatMs` as dead and reconnect with the cursor plus jitter. Cancel = abort the HTTP stream, or
+`notifications/cancelled` on stdio. Don't apply your normal request timeout to `events/stream`;
+server SDKs MUST exempt it from concurrent-request caps.
+
+**Webhook.** `events/subscribe {name, arguments, delivery:{mode:"webhook", url, secret}, cursor, maxAgeMs?, ttlMs?}`
+→ `{resultType, id, refreshBefore, cursor, truncated, deliveryStatus?}`.
+- Requires an **authenticated principal** (else `Forbidden`); unauthenticated servers may offer
+  poll/push but not webhook. Subscription key = `(principal, delivery.url, name, arguments)`; `id`
+  is server-derived, goes in `X-MCP-Subscription-Id`, and is a routing handle, not a capability.
+- `delivery.secret` is **client-generated**, `whsec_` + base64 of 24–64 random bytes (else
+  `InvalidParams`). Rotate by re-subscribing with a new secret; servers dual-sign during a grace window.
+- Idempotent: re-calling `events/subscribe` with the same key refreshes the TTL — do it before
+  `refreshBefore`. `ttlMs: null` requests no expiry; the server then MUST persist it across restarts.
+- Deliveries are Standard Webhooks POSTs (`webhook-id`, `webhook-timestamp`,
+  `webhook-signature: v1,<HMAC-SHA256>`). Receivers MUST verify before processing, SHOULD reject
+  timestamps older than 5 minutes, dedupe retries on `webhook-id` and events on `eventId` **scoped
+  to the subscription**. Return `2xx` only after durably accepting the event; bounded retries with
+  backoff; ordering is best-effort (use `timestamp`).
+- Control bodies: `{"type":"gap","cursor":…}`, `{"type":"terminated","error":…}`,
+  `{"type":"verification","challenge":…}` (echo the challenge in a `2xx` body).
+- `events/unsubscribe {name, arguments, delivery:{url}}` for eager cleanup.
+
+**Cursors.** Opaque, client-owned; persist the latest per subscription and always pass it back.
+`truncated: true` (poll body, push `active`, webhook response or `gap` envelope) means events were
+skipped — re-read authoritative state with tools. `maxAgeMs` bounds replay after long downtime.
+At-least-once only when the upstream is durable and you resume from the cursor; dedupe by `eventId`.
+There is no server method to list subscriptions; the client owns that registry.
+
+**Errors** (general-purpose codes allocated by SEP-3415): `InvalidParams -32602`,
+`NotFound -32023`, `Forbidden -32024`, `ResourceExhausted -32025`, `Unsupported -32026`,
+`CallbackEndpointError -32027` (webhook only; `data.reason` ∈ `connection_refused`, `timeout`,
+`tls_error`, `http_4xx`, `http_5xx`, `challenge_failed`).
+Streamable HTTP: `events/poll|stream|subscribe|unsubscribe` MUST send `Mcp-Name: <event name>`
+(mismatch → `400` + `-32020`); `events/list` has no `Mcp-Name`.
+
+**Server checklist**
+- [ ] Advertise the extension; set `listChanged` only if you send `notifications/events/list_changed`.
+- [ ] Each event type: `inputSchema`, `payloadSchema`, honest `delivery` list. Evolve schemas
+      additively; publish breaking changes under a **new event name**.
+- [ ] `eventId` = upstream id; encode the upstream position in the cursor; `cursor: null` for
+      no-replay types.
+- [ ] Authorize at subscribe time, re-check periodically, `terminated` (`Forbidden`) on revocation.
+- [ ] Minimal payloads (ids and triage fields); clients fetch full content with tools.
+- [ ] Webhook: https-only callbacks, SSRF checks **at delivery time** (no redirects, connect to the
+      validated IP), endpoint verification before first delivery, Standard Webhooks signing,
+      category-only `lastError`, subscription limits (`ResourceExhausted`).
+- [ ] Push: heartbeats, exempt `events/stream` from concurrency caps.
+
+**Client checklist**
+- [ ] Only call `events/*` after seeing the capability; validate arguments against `inputSchema`.
+- [ ] Persist cursors durably per subscription; resume with them; honor `truncated`.
+- [ ] Dedupe by `eventId` per subscription; tolerate out-of-order and duplicates.
+- [ ] Treat payloads as **untrusted** (prompt injection) — sanitize or sandbox before the model.
+- [ ] Receipt of an event is **not** authorization to act; follow-up tool calls go through normal auth.
+- [ ] Generate webhook secrets with a CSPRNG in the SDK; refresh before `refreshBefore`.
+- [ ] Respect `nextPollMs` (with a floor) and heartbeats; jittered reconnects.
+
+**SDK support (2026-11-21):** no Events implementation found in the official Python SDK (`main`
+or 2.3.0) or in FastMCP's docs index. The client matrix lists ChatGPT as **Partial (webhook only)**,
+and notes most implementations predate SEP-3415 Final. Build on the raw wire shapes above, or check
+the TypeScript SDK (not verified here).
+
+### 15.4 Skills over MCP (`io.modelcontextprotocol/skills`)
+
+Stage: **Beta** (SEP-2640 Final). Sources:
+[Skills overview](https://modelcontextprotocol.io/extensions/skills/overview) ·
+[ext-skills spec](https://github.com/modelcontextprotocol/ext-skills/blob/main/specification/beta/skills.mdx) ·
+[SEP-2640](https://modelcontextprotocol.io/seps/2640-skills-extension).
+
+A skill is an [Agent Skills](https://agentskills.io/specification) directory (`SKILL.md` with YAML
+frontmatter `name` + `description`, plus supporting files). The extension adds **discovery**; the
+files themselves are ordinary resources read with `resources/read`.
+
+**Capability.** Servers MUST declare **both** `resources` and the extension:
+`{"resources": {}, "extensions": {"io.modelcontextprotocol/skills": {"directoryRead": true}}}`
+(`directoryRead` optional, default `false`). Declaring it means you MUST implement `skills/list`
+and `skills/get`.
+
+| Method | Params | Result |
+|---|---|---|
+| `skills/list` | `cursor?` | `{resultType:"complete", skills:[Skill], nextCursor?, ttlMs, cacheScope}` |
+| `skills/get` | `uri` | `{resultType:"complete", skill: Skill, ttlMs, cacheScope}` — MUST answer for every skill served, listed or not |
+| `resources/read` | `uri` | normal read result for `SKILL.md` and supporting files |
+| `resources/directory/read` | `uri` (no trailing slash), `cursor?` | direct children; child dirs have `mimeType: "inode/directory"`. Only if `directoryRead: true` |
+
+`Skill` = `{uri, frontmatter, resources}`: `uri` of the `SKILL.md` (SHOULD use `skill://`),
+`frontmatter` = **all** YAML fields unchanged, `resources` = complete manifest
+`[{uri, digest: "sha256:<hex>", size}]` including `SKILL.md`, or the string `"dynamic"`. A manifest
+is atomic (never split across pages). The `SKILL.md` parent directory's last segment MUST equal
+`name`. Unknown skill/file/bad directory URI → `-32602`; internal failure → `-32603`. Servers
+SHOULD stay within **512 files / 16 MiB per skill**; hosts MUST support up to that.
+
+**Host rules that matter:** identity is (server, URI), never name or scheme alone; reading
+`SKILL.md` is not activation; don't prefetch files on connect/list/approve; restrict reads to the
+retained manifest; verify size, SHA-256 and frontmatter before use; persisted approval binds to the
+full set of URIs + digests (any change revokes it); tag content with its originating server;
+`allowed-tools` and any host-side execution need explicit per-skill approval; same-named skills
+must not silently replace each other; cached copies must be tamper-proof or re-verified and kept out
+of filesystem skill-discovery paths.
+
+**Serving a folder of skills from Python:**
+- FastMCP ≥ 4.2.0 (experimental):
+  `FastMCP("Skills", providers=[SkillsDirectoryProvider(root)])` from
+  `fastmcp.skills.provider` serves every subfolder with a `SKILL.md` at `skill://<path>/SKILL.md`
+  and answers `skills/list`/`skills/get`; `Skill.from_directory(...)` +
+  `SkillCatalogProvider([...])` for a hand-picked set. `directoryRead` isn't implemented there.
+  Client: `client.list_skills()`, `client.read_skill(uri)` (verifies digests).
+  [Docs](https://gofastmcp.com/docs/servers/skills.md).
+- Official SDK: a `Skills` server/client extension (`Skills(list_skills=…, get_skill=…, read_directory=…)`)
+  is merged on `python-sdk` `main` (2026-10-11) but is **not in a release** as of `mcp` 2.3.0. It is
+  a protocol adapter only — you serve the bytes and compute the manifest yourself.
+  [Docs](https://py.sdk.modelcontextprotocol.io/advanced/skills/).
+
+**Claude accepts far less than the spec ceiling**: 100 skills per server, and scanned skills are
+capped at 100 KB per text file / 400 KB per skill, with archives and some binaries refused. Naming,
+approvals and availability: [§15.9](#159-claude-as-a-host).
+
+### 15.5 Server Cards (pre-connection discovery)
+
+Stage: **Beta** per the [extensions overview](https://modelcontextprotocol.io/extensions/overview)
+(SEP-2127 Final); the [`ext-server-card`](https://github.com/modelcontextprotocol/ext-server-card)
+README still labels itself Experimental — pin a commit.
+
+A Server Card is a static JSON document describing a **remote** server before you connect:
+identity (`name`, `version`, `description`, optional `title`/`icons`/`repository`/`websiteUrl`),
+remote endpoints (URLs, headers, URL variable templates, supported protocol versions, per-extension
+info) and `_meta`. It deliberately omits tools/resources/prompts (use runtime list calls) and local
+install metadata (that's the MCP Registry's `server.json`, §22.5). Recommended location:
+`GET <streamable-http-url>/server-card`; domain-level discovery goes through an
+[AI Catalog](https://github.com/Agent-Card/ai-catalog) at `/.well-known/ai-catalog.json` whose
+entries have `type: "application/mcp-server-card+json"` and either `url` or inline `data`.
+`$schema` is `https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json`.
+`server/discover` remains the live, in-protocol source of truth once connected.
+
+### 15.6 Picking the right mechanism
+
+| You need… | Use |
+|---|---|
+| The result of a long operation **the client started** | Tasks (§15.1) |
+| To react to something that happened **upstream**, possibly with no user present | Events (§15.3) |
+| To know a list or a subscribed resource changed while connected | Core `subscriptions/listen` (§6) |
+| User input or an LLM call in the middle of one request | MRTR (§7) — or `inputRequests` inside a Task |
+| Interactive UI in the conversation | MCP Apps (§15.2) |
+| Ship reusable workflow instructions with your server | Skills (§15.4) |
+| Take a user's file into a tool, or hand one back (Claude connectors) | File Uploads and Downloads (§15.8) |
+| Let clients find and configure you before connecting | Server Cards (§15.5) + Registry (§22.5) |
+| Machine-to-machine or enterprise-IdP auth | §16.8 / §16.9 |
+
+### 15.7 Experimental extensions (do not build on without pinning)
+
+Listed on the [extensions overview](https://modelcontextprotocol.io/extensions/overview); any of
+these can change or disappear: `experimental-ext-interceptors` (intercept/validate/transform
+operations), `experimental-ext-variants` (a server exposing several variants of itself),
+`experimental-ext-tool-annotations` (action metadata and trust annotations),
+`experimental-ext-file-uploads` (out-of-band file transfer to tools; Claude connectors ship it in
+beta, see [§15.8](#158-file-uploads-and-downloads-iomodelcontextprotocolfiles)), `experimental-ext-filesystems`
+(list/search/write on resources).
 
 Official extensions live in `modelcontextprotocol/ext-*` repositories; experimental ones in
-`experimental-ext-*`, each tied to a Working or Interest Group. Promotion goes through the SEP
-Extensions Track and requires at least one reference implementation in an official SDK.
+`experimental-ext-*` or under `specification/experimental/` of an `ext-` repo, each tied to a
+Working or Interest Group. SDKs may implement any extension but aren't required to for conformance.
+
+### 15.8 File Uploads and Downloads (`io.modelcontextprotocol/files`)
+
+Stage: **Experimental** (draft spec in `experimental-ext-file-uploads`; expect breaking changes).
+Sources: [Claude connector guide: Support file uploads and downloads](https://claude.com/docs/connectors/building/files.md)
+(checked 2026-11-30) ·
+[extension spec (draft)](https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md).
+This is the one experimental extension Claude ships (beta), so it gets its own section. Bytes never
+travel inside JSON-RPC: the server hands out signed **targets** and Anthropic's servers `PUT`/`GET`
+the file directly against your storage.
+
+**Claude-side requirements (none of these produce an error on your server; files just don't move):**
+
+- The connector is added **from its Connectors Directory listing**, and the server URL exactly
+  matches the listing (one URL, or a fixed set under "Multiple URLs"; no per-customer URL patterns).
+  Added by URL ⇒ Claude sends no files and strips files from results.
+- Revision `2026-07-28` over Streamable HTTP, on a library that can return `resultType:
+  "upload_required"` (see the SDK notes below).
+- **Approved hosts.** Email `mcp-review@anthropic.com`, subject `Connector file hosts: <connector name>`,
+  listing every storage host (≤ 50, wildcards reviewed case by case), production vs testing, shared vs
+  dedicated, CDN or not, proof of ownership, and the test account (plus Organization ID on Team/Enterprise).
+  At least one approved host is required even if every file goes through your MCP server. Claude
+  refuses URLs on any other host, on IP addresses, or on a storage/CDN host shared by all of a
+  provider's customers (e.g. a dotted S3 bucket name). A new host or server URL needs a new approval.
+- Team/Enterprise: an Owner turns on **File uploads to connectors** / **File downloads from
+  connectors** under Organization settings → Connectors. Unavailable with HIPAA, ZDR, CMEK, an IP
+  allowlist, or a non-US default data workspace.
+
+**Negotiation.** Server: `capabilities.extensions["io.modelcontextprotocol/files"]` = `{"upload": {}}`
+if you take uploads, `{}` if you only return files (`download` is client-only; never advertise it).
+Answer `server/discover` well under 2 s, identically on every instance; any non-401 error (e.g.
+`-32601`) can make Claude drop the extension for your server for about a day. Client: each
+`tools/call` declares `{"upload": {}, "download": {}}` (either, both, or neither) under
+`_meta["io.modelcontextprotocol/clientCapabilities"].extensions`. Read it on **every call**; treat an
+older-revision call, or a settings object with an unknown `revision`, as declaring neither.
+
+| Call doesn't declare… | Respond |
+|---|---|
+| `upload`, and a file argument has `size > 0` and no `data` | JSON-RPC `-32021`, HTTP 400, `data.requiredCapabilities.extensions["io.modelcontextprotocol/files"] = {"upload": {}}`; don't run the tool |
+| `download` | Run without a target; say in `content` that no file was delivered (and where to get it). If the tool is pointless without it, `-32021` |
+
+**Marking a file argument.** Add `x-mcp-file` to the object schema of a **top-level** argument and copy
+the file object's shape verbatim, or Claude may not recognize it:
+
+```json
+"file": {
+  "type": "object",
+  "description": "A PDF of up to 50 MiB.",
+  "x-mcp-file": {"accept": ["application/pdf"], "maxSize": 52428800},
+  "properties": {
+    "id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "name": {"type": "string"}, "mimeType": {"type": "string"},
+    "size": {"type": "integer", "minimum": 0},
+    "digest": {"type": "object",
+               "properties": {"algorithm": {"const": "sha-256"}, "value": {"type": "string"}},
+               "required": ["algorithm", "value"]}
+  },
+  "required": ["id", "mimeType", "size"]
+}
+```
+
+Allowed variations: optional (`anyOf` with `{"type": "null"}`), several files (array whose `items` is
+the file object), digest required. Keep `x-mcp-file`/`allOf`/`anyOf`/`oneOf` (and exotic keywords
+like `patternProperties`) **off the root** of `inputSchema`. `accept` and `maxSize` are hints: state
+limits in `description` and enforce them yourself. Expect `application/octet-stream` (and
+`text/plain` for JSON) as `mimeType`; check real bytes on the second call. Add file arguments to
+**new** tools only (clients without the extension can't fill them), list the tool to every account
+you show it to regardless of declaration, give savers `readOnlyHint: false, destructiveHint: true`
+plus a `title`, and never return an input request from a tool that moves a file.
+
+**Upload = two `tools/call`s with the bytes in between** (an MRTR-shaped flow, [§7](#7-multi-round-trip-requests-mrtr)):
+
+1. Call 1 carries `{id, name, mimeType, size, digest?}` and no bytes. Check permission, quota, type,
+   size. Don't run the tool. Answer:
+   ```json
+   {"resultType": "upload_required",
+    "uploads": [{"fileId": "file-1", "url": "https://upload.example.com/u/01JD...?sig=...",
+                 "headers": {"Content-Type": "application/pdf"}, "credentials": "omit"}],
+    "requestState": "..."}
+   ```
+   One target per file with `size > 0` and no `data`; `method` defaults to `PUT` (set `"POST"` for a
+   `form` multipart target, with no `Content-Type` header). Refusing = `resultType: "complete"`,
+   `isError: true`, actionable text. Call 1 can repeat: issue a fresh target and `requestState` each time.
+2. Anthropic's servers send each file **at most once**. Reply `2xx` only after the whole file is
+   stored; anything else (including a redirect) fails the upload and you get no call 2.
+3. Call 2 = identical arguments + `params.requestState`. It does **not** prove the bytes arrived. In
+   order: verify you issued `requestState`, it's unexpired and unused (else `-32602`) → compare tool
+   name, arguments (as JSON values) and user (else `-32602`) → copy the staged file somewhere the
+   target can't overwrite, confirm it exists, check size, bytes and SHA-256 that **you** compute (else
+   `isError: true`) → if the tool isn't idempotent, mark `requestState` used in one atomic write to
+   shared storage (else `-32602`) → finalize, run, return. Never answer call 2 with another upload
+   request; respond well within 60 s.
+
+**`requestState` for uploads** binds tool name, arguments, every target, the signed-in user ID, and
+"an upload was issued", **not** the access token (it can rotate between calls). Store it server-side
+behind a random ID, or seal it with authenticated encryption and a key all instances share (same
+lesson as [§10.7](#107-mrtr-in-the-sdk)). Expire after ~1 h (~2 h with several targets); every target
+must die before its `requestState` does.
+
+**Targets (both directions):** `https` on 443, public-IPv4 host, public CA, TLS 1.3 or 1.2 with
+ECDHE + AES-GCM/ChaCha20; self-authorizing short-lived signed URL with `credentials: "omit"`, one file,
+one direction; no `#`; only the headers your storage needs (Claude refuses `Authorization`, `Cookie`,
+`Host`, `Content-Length`, `Date`, `User-Agent`); no undefined fields; **never log** URLs, headers,
+form fields, inline data, or `requestState`. A bad upload target makes Claude refuse the whole
+response; a bad download target drops that file or replaces the result with an error. No redirects,
+sign-in pages, bot challenges, or `User-Agent`/source-IP filters in front of the URL.
+
+- **Upload URLs**: valid ≥ 20 min (≥ 75 min with several targets); each to its own randomly named,
+  write-once, size-enforced staging object; sign `Content-Length` and a write-once condition such as
+  `If-None-Match: *` as headers (list the condition, omit `Content-Length`; Claude sets it to `size`).
+  `boto3`: client in the bucket's region with `Config(signature_version="s3v4",
+  s3={"addressing_style": "virtual"})`, and no dot in the bucket name. A query containing
+  `x-amz-checksum-crc32=AAAAAA%3D%3D` is the empty-body checksum (JS SDK: `requestChecksumCalculation:
+  "WHEN_REQUIRED"`). No target for 0-byte files.
+- **`credentials: "include"`** is only for a URL with the same scheme/host/port as the connector,
+  served by the MCP app itself; Claude then sends the tool call's `Authorization` header. Check the
+  token belongs to the user. Use `"omit"` instead for large uploads (can arrive 20 min later), several
+  uploads (each must start within 5 min), large downloads (no resume), unauthenticated connectors,
+  and health-data connectors.
+
+**Download** — list the file in the result's `_meta`, describe it in `content` (and
+`structuredContent` if present):
+
+```json
+{"resultType": "complete",
+ "content": [{"type": "text", "text": "Offering q3-orders.csv for download."}],
+ "_meta": {"io.modelcontextprotocol/files": {"downloads": [{
+   "name": "q3-orders.csv", "mimeType": "text/csv", "size": 20971520,
+   "digest": {"algorithm": "sha-256", "value": "<base64url, no padding>"},
+   "url": "https://download.example.com/d/01JD...?sig=...", "credentials": "omit"}]}}}
+```
+
+Exact `size` and real `mimeType` (a mismatch with `size`/`digest` fails the download); a bare file name
+with an extension; list only ready files and don't change them while the URL lives (~1 h, multi-`GET`
+if possible); give the final storage URL, not one that redirects (resolve your own redirect without
+following it). **Don't repeat the URL, its query, path token or header values anywhere else in the
+result**, and add no other signed links, or Claude drops the file or errors. Serve `200` whole,
+`206` + `Content-Range` for `Range`, a stable strong `ETag`, uncompressed. Only from tools meant to
+hand over a file, without `isError`, and safe to repeat.
+
+**Limits:**
+
+| What | Limit |
+|---|---|
+| Files per upload call / per download result | 10 / 10 (Claude Code sends up to 8 per call) |
+| Each call's response time (both upload calls) | 60 s; ~200 s for the whole upload in a Claude chat |
+| Response that requests, finishes or returns a file | well under 1,000,000 bytes (target bytes excluded) |
+| Receiving an upload | max(80 s, 30 s + 1 s per 4 MiB); 60 s after the last byte; 30 s max read pause |
+| Serving a `GET` | start ≤ 30 s; body ≤ 30 s + 1 s per 256 KiB (≥ 1.875 MiB per 30 s); total ≤ 290 s |
+| Target URL / headers / form | 8,192 B / 16 headers (name ≤ 128 B, value ≤ 4,096 B) / 32 fields, 64 KiB total |
+| `requestState` | < 32,000 ASCII chars |
+
+Send every MCP response with HTTP 200 (except the `-32021` 400 above).
+
+**Python SDK support.** Use the **low-level `Server`** of `mcp` 2.3.0. `MCPServer` (and FastMCP
+4.0.10) flatten an `upload_required` return into an ordinary result, so Claude sends nothing; and
+`MCPServer` installs `RequestStateBoundary`, which rejects call 2. Return plain dicts with
+`resultType` (and `ttlMs` + `cacheScope` in `tools/list`), always include a valid `content` list
+(without it the SDK can drop `isError`), keep `AUTH` + `TOKEN_VERIFIER` wired, serve the app as its
+own process (mounting it gives "Task group is not initialized"), and list your host in
+`allowed_hosts`. Anthropic's sample, condensed (`list_tools`, `create_target`, `second_call`, `AUTH`,
+`TOKEN_VERIFIER` are yours):
+
+```python
+from mcp.server.lowlevel import Server
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.shared.exceptions import MCPError
+
+FILES = "io.modelcontextprotocol/files"
+
+async def call_tool(ctx, params):
+    meta = (ctx.protocol_version >= "2026-07-28" and ctx.meta) or {}   # older revision ⇒ declares nothing
+    settings = ((meta.get("io.modelcontextprotocol/clientCapabilities") or {})
+                .get("extensions") or {}).get(FILES) or {}
+    declared = {} if "revision" in settings else settings               # unknown revision ⇒ not declared
+    try:
+        file = params.arguments.get("file", {})
+        if not isinstance(declared.get("upload"), dict) and file["size"] > 0 and "data" not in file:
+            raise MCPError(-32021, "This app can't send files to this connector, so the tool didn't run.",
+                           {"requiredCapabilities": {"extensions": {FILES: {"upload": {}}}}})
+        if params.request_state is None:                                 # call 1
+            url, state = await create_target(params, ctx)
+            return {"resultType": "upload_required",
+                    "uploads": [{"fileId": file["id"], "url": url,
+                                 "headers": {"Content-Type": file["mimeType"]}, "credentials": "omit"}],
+                    "requestState": state}
+        return await second_call(params, declared, ctx, params.request_state)   # call 2
+    except MCPError:
+        raise
+    except Exception:            # log the type only: the message can contain a signed URL
+        return {"resultType": "complete", "isError": True,
+                "content": [{"type": "text", "text": "The tool failed. It might have done part of its work."}]}
+
+server = Server("example", on_list_tools=list_tools, on_call_tool=call_tool)
+server.extensions[FILES] = {"upload": {}}
+app = server.streamable_http_app(
+    json_response=True,
+    transport_security=TransportSecuritySettings(allowed_hosts=["mcp.example.com"]),
+    auth=AUTH, token_verifier=TOKEN_VERIFIER)
+```
+
+In `list_tools`, catch exceptions and re-raise `MCPError(-32603, "<your text>") from None` so no
+exception text (and no URL) leaks. TypeScript equivalent: `@modelcontextprotocol/server` 2.4.0 with
+`createMcpHandler`, `"content": []` on the upload request, and **no** body parser on `/mcp` (so not
+`createMcpExpressApp()`). `@modelcontextprotocol/sdk` 1.32.2 supports neither direction.
+
+**Testing.** First with curl: send call 1 with the full `_meta` envelope and the
+`MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name` headers ([§4.3](#43-required-headers)); `PUT` the file
+from outside your network (`curl --http1.1 --ipv4 -X PUT --data-binary @FILE -H 'Expect:' --max-time 80`);
+replay with `requestState`. Negative cases that must hold: changed argument / other user / tampered
+`requestState` → `-32602`; no or fake token → 401; missing or wrong-size bytes → `isError`; no
+`upload` declared → `-32021`; replayed or concurrent call 2 on a non-idempotent tool → runs once.
+Downloads: fetch whole, then `--range 100-199` → `206`. Then in Claude Code, using the connector
+**added from the directory**, with no other entry for the same server in `/mcp` (a plugin or manual
+entry hides the connector), signed in with no API key, not in plan or Don't Ask mode. To hide a tool
+in development, return it in `tools/list` only to test accounts with `cacheScope: "private"`; Claude
+can cache an account's tool list for ~6 h. Silent failures: a `server/discover` error in the last
+day, or `DISABLE_TELEMETRY` / `DO_NOT_TRACK` / `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` set (no
+transfers in that session). Downloads don't happen in plan mode.
+
+### 15.9 Claude as a host
+
+What Claude Code and claude.ai connectors actually do with the extensions above and with
+elicitation, beyond what the spec requires. Sources (checked 2026-11-30):
+[Claude Code MCP docs](https://code.claude.com/docs/en/mcp) (sections *MCP tasks for server
+authors*, *Respond to MCP elicitation requests*, *Use skills from MCP servers*) and §15.8's
+connector guide. Version numbers are Claude Code releases.
+
+**Tasks** ([§15.1](#151-tasks-iomodelcontextprotocoltasks)).
+
+- On a `2026-07-28` connection Claude Code declares `"io.modelcontextprotocol/tasks": {}` per
+  request, and **omits it on a `tools/call` that can't become a task**. Answer with a task only when
+  that request declared it, or the call fails with `Unsupported result type 'task' for tools/call`.
+  The same error follows a task answer with no `taskId`, no valid `status`, or an unknown status.
+- The task object is the JSON-RPC `result` (no `content` needed): `resultType: "task"` (without it,
+  it's read as a plain result), `taskId` (≤ 128 printable ASCII, no spaces, else
+  `returned a malformed task handle`; keep it valid across connections because a resumed session
+  polls on a new one), `status`, `createdAt`, `lastUpdatedAt`, `ttlMs` (may be `null`), optional
+  `statusMessage` / `pollIntervalMs`. Claude Code ≥ 2.1.317 tolerates missing timestamps/`ttlMs` and
+  `pollIntervalMs: null`; send them anyway for older clients.
+- On HTTP and claude.ai connector servers the task answer must arrive inside the per-request
+  timeout: accept the job, answer, then work.
+- Polling: `tasks/get` immediately, then each interval. Responses carry `resultType: "complete"` plus
+  the required task fields. Local clamp is 250–30,000 ms, default 2,000 when absent or `null`. Cloud
+  sessions and claude.ai chats may raise anything below 1,000, default to ≤ 10 s, and slow to 10 s
+  after a minute and 30 s after 10 minutes; values above 30,000 are honored and just delay results.
+  Recommended: `pollIntervalMs` 10,000–30,000 for jobs over a minute, 2,000 for shorter ones.
+- `statusMessage` shown in `/tasks` is the one from the **latest** `tasks/get`; omitting it clears it.
+- Terminal handling: `completed` → the top-level `result` is the normal tool result (`isError: true`
+  counts as failure); `failed` → `error.message`, else `statusMessage`, else `Task failed`;
+  `cancelled` → `statusMessage`, else `Task was cancelled by the server`.
+- `input_required`: each `inputRequests` key is answered once via `tasks/update`; keys beyond **16
+  per task** are ignored. `elicitation/create` reaches a person in interactive terminals (and on
+  cloud cards); `roots/list` is served only outside the cloud. Anything Claude Code can't serve makes
+  it cancel the task.
+- `-32602` from `tasks/get` = unknown task: retried for about 5 minutes, then reported as unknown.
+  `tasks/cancel` is sent when Claude or the user stops the task (not on exit). **`tasks/result`,
+  `tasks/list` and `notifications/tasks` are never used**: put everything in `tasks/get`.
+- Keep finished results **at least an hour**: a user can exit and resume later, and gets the result
+  only if your server still knows the task. Set `ttlMs` = longest run + retention (e.g. `5400000` for
+  a 30-minute job), or `null` for no limit. Claude Code doesn't drop a task because `ttlMs` passed.
+
+**Elicitation** ([§7](#7-multi-round-trip-requests-mrtr), [§2.6](#26-naming-and-elicitation-schema-rules)).
+
+- Claude Code declares `elicitation: {form: {}, url: {}}` on `2026-07-28` connections, and on older
+  revisions for stdio/`sse`/`http`/`ws` servers in the user's own config (≥ 2.1.287). Other
+  older-revision connections, such as claude.ai connectors, get bare `elicitation: {}` = **form only**.
+- Java MCP SDK ≤ 0.17.0 servers can reject the `{form, url}` declaration.
+- URL mode hands the URL to the OS URL handler as a command-line argument with a length cap: roughly
+  **8,000 characters** of plain URL, about **4,000** if it's mostly percent-escapes (each escaped
+  character counts four times). Over the cap, the user can only decline, so keep elicitation URLs
+  short (put state server-side, not in the query).
+- Users can auto-answer with the `Elicitation` hook; cloud sessions show form/URL cards with
+  Submit / Open link → "I'm done, continue" / Decline.
+
+**Skills** ([§15.4](#154-skills-over-mcp-iomodelcontextprotocolskills)). Public beta, Claude Code ≥ 2.1.331.
+
+- Works for claude.ai connectors, user-added servers, and plugin servers. A skill is named
+  `<server>:<skill>` and is invocable as `/<server>:<skill>`; connectors and plugins add prefixes
+  (`claude_ai_Docs:pdf`, `plugin_my-plugin_docs:pdf`), and characters other than letters, digits,
+  `-` become `_`. Pick server and skill names that survive that.
+- **Smaller limits than the spec**: up to 100 skills per server shown. Skills that Anthropic scans
+  (third-party Directory connectors, and custom connectors in Enterprise orgs with scanning on) are
+  capped at **100 KB per text file and 400 KB per skill**. Images, fonts, PDFs, audio/video and lock
+  files aren't scanned or counted. Archives, other binaries (WebP, OTF), and text under folders like
+  `dist/` stop the skill loading. The spec's 512 files / 16 MiB is not what Claude accepts.
+- Approval: auto mode decides without reading the skill; manual/`acceptEdits` prompt, and **Allow
+  this version** holds until the server changes the skill's files. Permission rules:
+  `Skill(mcp__docs__*)` (all of a server's skills, deny/ask/allow), `Skill(docs:pdf)` (one skill),
+  `mcp__docs` (skills and tools). `allow` rules work only in user/managed settings and not for
+  connectors, `.mcp.json`, or plugin servers. Typing the command needs no approval.
+- Not available in cloud sessions, `claude -p`, `claude remote-control` server mode, GitHub Actions,
+  the Agent SDK, Desktop-app connectors/extensions, cloud providers, a custom `ANTHROPIC_BASE_URL`,
+  `apiKeyHelper`, `ANTHROPIC_AUTH_TOKEN`, or HIPAA/ZDR/CMEK orgs. Team/Enterprise: off until an
+  Owner enables **Skills over MCP** (connectors) or managed settings set `disableDirectMcpSkills:
+  false` (other servers).
+- Debugging a server that shows tools but no skills: `/mcp` must show a **Protocol** row (revision
+  `2026-07-28` over HTTP or stdio); a stdio server slower than 3 s to start should be launched
+  directly rather than via `npx`; `claude --debug=mcp` shows the log. During the beta Anthropic keeps
+  skills off for some connectors.
 
 ---
 
@@ -2290,6 +2936,165 @@ async def verify_token(token: str) -> bool:
 > **Always use `hmac.compare_digest()`.** `==` and `!=` short-circuit on the first differing byte —
 > a timing side channel.
 
+### 16.8 OAuth Client Credentials extension (machine-to-machine)
+
+Identifier `io.modelcontextprotocol/oauth-client-credentials` · Stage **Stable** (revision
+`2026-07-28`) · Sources: [overview](https://modelcontextprotocol.io/extensions/auth/oauth-client-credentials) ·
+[normative spec](https://github.com/modelcontextprotocol/ext-auth/blob/main/specification/stable/oauth-client-credentials/2026-07-28/oauth-client-credentials.mdx) ·
+[SEP-1046](https://modelcontextprotocol.io/seps/1046-support-oauth-client-credentials-flow-in-authoriza) ·
+RFC 6749 §4.4 · RFC 7523.
+
+**When:** no human in the loop — scheduled jobs, CI/CD, daemons, server-to-server. If a user should
+approve access, use the core auth-code + PKCE flow (§16.1) instead.
+
+**Rules (normative):** HTTP transports only; conform to the core authorization spec too
+(PRM discovery, `resource=` indicator, audience validation). Credentials are **pre-registered
+out-of-band** — DCR is not used. Client authentication MUST be one of:
+- **JWT assertion (RECOMMENDED)** — RFC 7523 §2.2, `private_key_jwt`.
+- **Client secret** — OAuth 2.1 §2.4.1.
+
+AS metadata MUST list `private_key_jwt` and/or `client_secret_basic` in
+`token_endpoint_auth_methods_supported`, and `token_endpoint_auth_signing_alg_values_supported`
+when JWT auth is offered.
+
+**Flow:** request without token → `401` + `WWW-Authenticate: Bearer resource_metadata="…"` → fetch
+PRM → pick AS → fetch AS metadata (OAuth then OIDC well-knowns) → `POST /token` → call MCP with
+`Authorization: Bearer`.
+
+```http
+POST /token HTTP/1.1
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=client_credentials
+&client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer
+&client_assertion=<signed JWT>
+&resource=https%3A%2F%2Fmcp.example.com
+&scope=mcp%3Aread
+```
+
+With a JWT assertion `client_id` is omitted (identity is the JWT `sub`). Assertion claims per the
+overview: `iss` = `sub` = client id, `aud` = the AS **issuer identifier** only (RFC 10070 disallows
+the token endpoint URL that RFC 7523 allowed), `exp`, `iat`. The secret variant sends
+`grant_type=client_credentials&client_id=…&client_secret=…&resource=…&scope=…`.
+
+> **Spec inconsistency (flagged 2026-11-21):** the metadata rule names `client_secret_basic`
+> (HTTP Basic header), while the spec's secret example sends the secret in the form body
+> (`client_secret_post` style). Support whichever the AS advertises.
+
+**Client steps:** declare `io.modelcontextprotocol/oauth-client-credentials` in per-request
+`clientCapabilities.extensions` · get a token before calling · send it on every request · refresh
+before expiry (these tokens are usually short-lived) · **pin the expected AS issuer** so
+credentials are never sent to an AS a malicious server advertises.
+
+**Server steps:** validate signature/claims (JWKS), **audience**, and scopes on every request;
+advertising the extension in `server/discover` is optional but recommended.
+
+Python (official SDK, present since `mcp` 2.0.0; example from the overview page):
+
+```python
+from mcp.client.auth.extensions.client_credentials import (
+    ClientCredentialsOAuthProvider, PrivateKeyJWTOAuthProvider, SignedJWTParameters)
+
+provider = ClientCredentialsOAuthProvider(
+    server_url="https://mcp.example.com/mcp", storage=token_storage,
+    client_id="my-service", client_secret=secret_from_vault,
+    scope="read write", issuer="https://auth.example.com")      # issuer pin
+
+jwt = SignedJWTParameters(issuer="my-service", subject="my-service",
+                          signing_key=pem, signing_algorithm="RS256", lifetime_seconds=300)
+provider = PrivateKeyJWTOAuthProvider(
+    server_url="https://mcp.example.com/mcp", storage=token_storage, client_id="my-service",
+    assertion_provider=jwt.create_assertion_provider(), scope="read write",
+    issuer="https://auth.example.com")
+
+async with httpx2.AsyncClient(auth=provider) as http:
+    async with Client(streamable_http_client("https://mcp.example.com/mcp", http_client=http)) as c:
+        await c.list_tools()
+```
+
+TypeScript (`@modelcontextprotocol/client`): `new ClientCredentialsProvider({clientId, clientSecret, expectedIssuer})`
+or `new PrivateKeyJwtProvider({clientId, privateKey, algorithm: "RS256", expectedIssuer})`, passed
+as `authProvider` to `StreamableHTTPClientTransport`. FastMCP client:
+[Machine-to-machine auth](https://gofastmcp.com/docs/clients/auth/client-credentials.md).
+
+**Security:** follow OAuth 2.1 §7 and RFC 7523 §5. Secrets are long-lived bearer credentials —
+keep them in a secrets manager, rotate, scope minimally, prefer JWT assertions (the key never
+leaves the client). Never put a secret in source, `.env` files in git, or command arguments.
+
+### 16.9 Enterprise-Managed Authorization extension (ID-JAG)
+
+Identifier `io.modelcontextprotocol/enterprise-managed-authorization` · Stage **Stable** (revision
+`2026-07-28`) · Sources: [overview](https://modelcontextprotocol.io/extensions/auth/enterprise-managed-authorization) ·
+[normative spec](https://github.com/modelcontextprotocol/ext-auth/blob/main/specification/stable/enterprise-managed-authorization/2026-07-28/enterprise-managed-authorization.mdx) ·
+[SEP-990](https://modelcontextprotocol.io/seps/990-enable-enterprise-idp-policy-controls-during-mcp-o) ·
+[draft-ietf-oauth-identity-assertion-authz-grant](https://datatracker.ietf.org/doc/draft-ietf-oauth-identity-assertion-authz-grant/) (rev 04 cited).
+
+**When:** employees use MCP clients and servers that are both SSO-enabled with the same enterprise
+IdP, and IT wants one place to allow/deny which client may reach which MCP server with which
+scopes — no per-server consent prompts, central revocation, an auditable issuance trail.
+
+**Roles:** Client = MCP client · Resource Server = MCP server · Resource Authorization Server =
+the AS named in the MCP server's PRM (RFC 9728) · IdP = enterprise identity provider.
+
+**Flow (three steps):**
+1. **SSO** to the MCP client via OIDC (keep the ID Token) or SAML (optionally exchange the
+   assertion for an IdP refresh token).
+2. **Token Exchange (RFC 8693) at the IdP** → ID-JAG:
+   ```
+   grant_type=urn:ietf:params:oauth:grant-type:token-exchange
+   &requested_token_type=urn:ietf:params:oauth:token-type:id-jag
+   &audience=<issuer of the MCP server's AS>          (MUST)
+   &resource=<MCP server resource identifier>         (OPTIONAL; if set MUST be the RFC 9728 id)
+   &scope=chat.read+chat.history
+   &subject_token=<ID token>&subject_token_type=urn:ietf:params:oauth:token-type:id_token
+   + client authentication if the IdP requires it for SSO
+   ```
+   The IdP evaluates admin policy and returns
+   `{"issued_token_type":"urn:ietf:params:oauth:token-type:id-jag","access_token":"<ID-JAG>","token_type":"N_A",…}`.
+   The ID-JAG is a JWT with `typ: oauth-id-jag+jwt` and claims `iss`, `sub`, `aud` (the AS),
+   `resource`, `client_id`, `scope`, `jti`, `exp`, `iat`, optional `email`.
+3. **JWT bearer grant (RFC 7523) at the MCP server's AS:**
+   `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer&assertion=<ID-JAG>` plus client auth
+   (pre-registered credentials, or a CIMD URL as `client_id`, optionally with `private_key_jwt`).
+   The issued access token MUST be audience-restricted to the MCP server in the ID-JAG `resource`.
+   Do **not** redirect the user to the MCP AS's authorize endpoint.
+
+**Discovery:** the MCP AS advertises `urn:ietf:params:oauth:grant-profile:id-jag` in
+`authorization_grant_profiles_supported` (AS metadata). Client declares the extension in
+per-request `clientCapabilities.extensions`.
+
+**Implementer checklists**
+- *Client:* SSO through the IdP and store the identity assertion · token-exchange for an ID-JAG per
+  MCP server · redeem it with the jwt-bearer grant · IdP endpoints configured at the **org** level,
+  not per user · handle scope errors (IdP policy can narrow scopes).
+- *MCP AS:* validate the ID-JAG signature against the IdP JWKS plus `iss`, `aud`, `exp`; map claims
+  to permissions; issue resource-bound tokens; link accounts on `sub` (stable) and fall back to
+  `email` only for pre-existing accounts.
+- *MCP server:* declare the requirement in its authorization metadata; optionally publish a
+  resource descriptor to the IdP admin console.
+
+**Admin / SSO notes:** clients usually must be pre-registered at the IdP for SSO; IdP visibility
+covers **token issuance only**, not MCP traffic — keep server-side audit logs; policy granularity
+is bounded by how fine-grained the MCP server's scopes are. Vendor support (per the overview's
+table, vendor-reported, check the draft revision each targets): Okta (XAA), Ping (PingFederate
+13.1+), Descope, Janssen, Athenz and ThunderID issue and accept; Auth0, Scalekit, WorkOS (early
+access), Stytch, AuthPlane, Keycloak (experimental) accept. Microsoft Entra ID is **not** listed.
+SDKs: Python `mcp` has `IdentityAssertionOAuthProvider` (client) and `IdentityAssertionParams`
+(server AS) since 2.0.0; FastMCP 4.0+ accepts ID-JAGs (beta) —
+[OAuthProxy identity assertion](https://gofastmcp.com/servers/auth/oauth-proxy#identity-assertion-sep-990).
+
+### 16.10 Choosing an auth model
+
+| Scenario | Use |
+|---|---|
+| A user interactively grants a client access | Core OAuth 2.1 auth-code + PKCE, CIMD client id (§16.1–16.4) |
+| No user: daemon, CI/CD, server-to-server | OAuth Client Credentials extension (§16.8) |
+| Employees via a corporate IdP, centrally governed | Enterprise-Managed Authorization (§16.9) |
+| Local stdio server | No OAuth — credentials from the environment (§16.1) |
+| Private service-to-service on a trusted network | API key (§16.7), still over TLS |
+
+Source: [Authorization extensions overview](https://modelcontextprotocol.io/extensions/auth/overview).
+
 ---
 
 ## 17. Middleware
@@ -2565,7 +3370,8 @@ method raises `MCPError` only when the server answered with a JSON-RPC **error**
   request, and give it a TTL.
 - **Any handle you mint** and pass back as a tool argument is now security-relevant. It is
   indistinguishable, to the server, from something the model made up. Treat every handle as
-  untrusted input and re-authorize on use.
+  untrusted input and re-authorize on use: never treat possession as authentication, use CSPRNG
+  expiring handles, and key stored state by the verified user (`<user_id>:<handle>`) — §21.6.
 - **Subscription filters are a separate authorization decision** from resource reads
   ([§10.9](#109-subscriptions)).
 
@@ -2573,7 +3379,8 @@ method raises `MCPError` only when the server answered with a JSON-RPC **error**
 
 Servers MUST require per-client consent before forwarding requests to third parties. Proxy servers
 with static upstream client IDs MUST obtain user consent per dynamic client — this is what
-`OAuthProxy(require_authorization_consent=True)` implements.
+`OAuthProxy(require_authorization_consent=True)` implements. Full consent, cookie, redirect-URI
+and `state` requirements: §21.6.
 
 ### 21.4 Input validation
 
@@ -2598,6 +3405,56 @@ if not q:
 Clients SHOULD show tool inputs before calling, prompt for confirmation on destructive operations,
 display tool-invocation indicators, and log usage. Tool **annotations are untrusted** unless the
 server itself is trusted — they're UX hints, not a security boundary.
+
+### 21.6 Attack catalog (Security Best Practices, 2026-07-28)
+
+Source: [Security Best Practices](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices).
+Every attack the page lists, with its required mitigations. "Client" includes server-side
+deployments of an MCP client.
+
+| Attack | Who must act | Mitigations (MUST/SHOULD as written on the page) |
+|---|---|---|
+| **Confused deputy** (proxy server with a static upstream `client_id`) | Proxy servers | MUST keep per-user registry of approved `client_id`s and check it **before** the third-party flow; consent page MUST name the client, show upstream scopes and the registered `redirect_uri`, have CSRF protection, and forbid framing (`frame-ancestors` / `X-Frame-Options: DENY`); consent cookies MUST use `__Host-` prefix, `Secure`, `HttpOnly`, `SameSite=Lax`, be signed, and bind to the `client_id`; `redirect_uri` exact-string match; `state` MUST be CSPRNG, stored only **after** consent, single-use, short-lived (~10 min), validated exactly at callback. |
+| **Token passthrough** | Servers | Forbidden by the auth spec. Validate the token's audience is **this** server (RFC 9068 `aud`); never forward client tokens upstream — get your own upstream token. Passthrough defeats rate limits/monitoring and breaks audit trails. |
+| **SSRF** (client fetching OAuth metadata URLs supplied by a server; AS fetching CIMD URLs) | Clients, authorization servers | HTTPS only (http only for loopback in dev, with an explicit opt-out); block private, loopback, link-local (cloud metadata), `fc00::/7`, `fe80::/10` per RFC 9728 §7.7 — use a vetted library, not a hand parser (octal/hex/IPv4-mapped tricks); validate every redirect hop or disable auto-redirects; egress proxy (e.g. Smokescreen) for server-side clients; beware DNS TOCTOU — pin the resolved IP. |
+| **State handle hijacking** (replaces "session hijacking": there are no sessions) | Servers | MUST verify every inbound request; MUST NOT treat possession of a handle as authentication; SHOULD use CSPRNG, expiring handles; SHOULD bind state server-side to the user, e.g. key `<user_id>:<handle>` with `user_id` from the verified token. (Legacy session-id guidance: 2025-11-25 page.) |
+| **Local MCP server compromise** (malicious one-click install / startup command) | Clients | Before running a new local server, MUST show the **full, untruncated** command, flag it as code execution, require explicit approval, allow cancel; SHOULD highlight dangerous patterns (`sudo`, `rm -rf`, network, sensitive paths), sandbox with minimal privileges, grant extra access explicitly. Local server authors SHOULD prefer stdio, or protect HTTP with a token or a restricted unix socket/IPC. |
+| **OAuth authorization URL validation** (`javascript:`/`file:` URLs, shell injection when opening) | Clients | MUST allow only `https:` (and `http:` for loopback dev); MUST reject `javascript:`, `data:`, `file:`, `vbscript:`, etc. (allowlist, not blocklist); MUST NOT open URLs through a shell (`sh`, `cmd.exe`, PowerShell) — use platform non-shell APIs; web clients SHOULD set CSP (`script-src 'self'`, `default-src 'self'`); sanitize and log suspicious URLs. |
+| **stdio transport in proxy setups** (XSS → steal local proxy token → spawn arbitrary commands) | Proxies, clients | Fix the XSS classes above first; proxies SHOULD sandbox spawned servers, restrict filesystem access, log all spawns, require extra authorization for dangerous commands; run the proxy itself least-privileged / containerized. |
+| **Mix-up attacks** (malicious AS gets another AS's code) | Clients | RFC 9207 `iss` validation against the issuer recorded before redirect (§16.3). PKCE and resource indicators do **not** stop this. |
+| **Localhost redirect URI impersonation** (CIMD proves a domain, not which local process listens) | Authorization servers | Extra warnings for localhost-only redirect URIs; show the redirect hostname prominently ([auth security considerations](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/security-considerations)). |
+| **CIMD trust policy** | Authorization servers | Domain allowlists (protected servers) or any-HTTPS (open servers); reputation, domain-age or certificate checks; display the CIMD hostname to resist phishing. |
+| **Scope minimization** (broad token stolen) | Servers, clients | Minimal baseline scope; elevate via targeted `WWW-Authenticate` `scope="…"` challenges; accept down-scoped tokens; log elevations. Clients start with baseline scopes, **union** previously granted + newly challenged scopes on step-up, cache denials to avoid loops. Avoid: publishing every scope in `scopes_supported`, wildcard/omnibus scopes, whole-catalog challenges, silent scope-meaning changes, trusting token scopes without server-side authz. (Fallback when a challenge has no `scope`: request all of `scopes_supported`.) |
+
+### 21.7 Local server security
+
+Source: [Local Server Security](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/local-server-security).
+A local stdio server is ordinary software running with the user's privileges. The page's checklist:
+
+- **Own machine:** know every configured server and remove unused ones · run servers that need
+  nothing local **remotely** instead · identifiable publisher, **pinned version** · third-party
+  servers isolated (container, sandbox or VM) · per-server, narrowly scoped credentials — nothing
+  inherited from the shell, nothing reused · filesystem limited to specific directories, read-only
+  where possible · egress disabled or limited to known destinations · skim tool descriptions, and
+  have the client re-prompt when a tool definition changes.
+- **Fleet (IT/security admins):** allowlist of approved servers with published acceptance criteria
+  (identifiable publisher, readable source, provenance metadata, SBOM) · continuous inventory of MCP
+  client configs on managed machines · documented default isolation posture · audit logs of MCP
+  activity · ability to block a server's egress and rotate its credentials fleet-wide. Assume users
+  install servers without asking — this is endpoint/software governance.
+
+### 21.8 Extension-specific security
+
+- **Events (§15.3):** payloads are untrusted (prompt injection) and should be minimal; authorize at
+  subscribe time, re-check during delivery, terminate on revocation; receipt never authorizes an
+  action; webhook servers MUST do SSRF checks at **delivery** time and verify endpoints before
+  delivering; receivers verify Standard Webhooks signatures and timestamps.
+- **Skills (§15.4):** skill content is untrusted model input; verify manifest digests and
+  frontmatter; per-skill approval for `allowed-tools` or code execution; approval binds to the
+  exact manifest; tag origin server; cross-server reads need explicit approval.
+- **MCP Apps (§15.2):** render only in the host's sandboxed iframe.
+- **Auth extensions (§16.8–16.9):** pin the expected AS issuer for client credentials; ID-JAG
+  tokens must be audience-restricted to one MCP server.
 
 ---
 
@@ -2741,6 +3598,32 @@ services:
       timeout: 3s
       retries: 3
 ```
+
+### 22.5 Publishing: the MCP Registry
+
+Source: [Registry docs](https://modelcontextprotocol.io/registry/about) (Registry is in **preview**;
+data resets possible). The official Registry stores **metadata** (`server.json`) pointing at
+packages (npm, PyPI, NuGet, crates.io, OCI images, MCPB) or remote URLs; it does not host code and
+does not accept private servers. Hosts are expected to consume downstream aggregators that
+implement the Registry's OpenAPI spec, not the Registry directly.
+
+1. Install `mcp-publisher` (release binary or `brew install mcp-publisher`).
+2. `mcp-publisher init` → `server.json`
+   (`$schema: https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json`,
+   `name` like `io.github.<user>/<server>` or reverse-DNS, `description` ≤ 100 chars, unique
+   `version`, plus `packages[]` with `registryType`/`identifier`/`version`/`transport`, and/or
+   `remotes: [{"type": "streamable-http", "url": "https://…/mcp"}]`).
+3. Prove package ownership: PyPI/NuGet/crates.io — an `mcp-name: <server name>` line in the README
+   (crates.io strips HTML comments, so not in a comment there); npm — `mcpName` in `package.json`;
+   OCI — label `io.modelcontextprotocol.server.name`.
+4. `mcp-publisher login github` (personal namespace `io.github.<user>`; org namespaces need a
+   token — see the auth page), or `login dns` (TXT record `v=MCPv1; k=ed25519; p=…` on the apex) or
+   `login http` (`/.well-known/mcp-registry-auth`) for your own domain.
+5. `mcp-publisher validate` then `mcp-publisher publish`. Versions are immutable; use semver.
+   Automate with [GitHub Actions](https://modelcontextprotocol.io/registry/github-actions).
+
+Remote servers should publish `streamable-http` (SSE remotes only for legacy clients). Pair with a
+Server Card (§15.5) for pre-connection discovery.
 
 ---
 
@@ -3000,6 +3883,25 @@ fastmcp version
 - [ ] OAuth: PKCE `S256`, `resource=` on **both** authorization and token requests, `iss` validated
       per RFC 9207 without normalization, credentials keyed by issuer, `application_type` on DCR
 
+### Extensions & advanced auth
+
+- [ ] Every extension advertised in `server/discover` is implemented; none used unless the client
+      declared it **on that request** (§15.0)
+- [ ] Tasks: task persisted before `CreateTaskResult`; `tasks/get`/`tasks/update`/`tasks/cancel` served (§15.1)
+- [ ] Events: cursors, `eventId` = upstream id, minimal payloads, authz at subscribe + delivery,
+      webhook SSRF checks at delivery time, endpoint verification, signed deliveries (§15.3)
+- [ ] Skills: `resources` + skills capability, complete manifests with SHA-256 + size, `skills/get`
+      answers for every served skill, ≤ 512 files / 16 MiB (§15.4)
+- [ ] Files: `upload` advertised only if implemented; per-call declaration read (`-32021`); `x-mcp-file`
+      schema copied verbatim; signed one-shot targets on approved hosts; call 2 verifies
+      `requestState`, bytes and SHA-256 before running; no URL copies in results (§15.8)
+- [ ] Claude host: task only when the request declared it; results kept ≥ 1 h; skills within
+      Claude's 100 KB / 400 KB scan limits (§15.9)
+- [ ] Client credentials: AS issuer pinned, secrets in a vault, JWT assertion preferred (§16.8)
+- [ ] Enterprise-managed auth: ID-JAG validated (sig, `iss`, `aud`, `exp`), tokens bound to `resource` (§16.9)
+- [ ] Security catalog §21.6 walked: confused deputy, passthrough, SSRF, state handles, local
+      compromise, auth-URL validation, stdio proxy, mix-up, localhost redirect, CIMD trust, scopes
+
 ---
 
 ## Appendix A — Legacy (2025-11-25 era)
@@ -3185,12 +4087,44 @@ Or invert it in tests — see [§23.1](#231-in-memory-preferred).
 - [**Deprecated features registry**](https://modelcontextprotocol.io/specification/2026-07-28/deprecated) ·
   [Feature lifecycle policy](https://modelcontextprotocol.io/community/feature-lifecycle)
 - Extensions: [Overview](https://modelcontextprotocol.io/extensions/overview) ·
+  [Client matrix](https://modelcontextprotocol.io/extensions/client-matrix) ·
   [Tasks](https://modelcontextprotocol.io/extensions/tasks/overview) ·
-  [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview)
+  [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) ·
+  [Events](https://modelcontextprotocol.io/extensions/events/overview) ·
+  [Skills](https://modelcontextprotocol.io/extensions/skills/overview) ·
+  [Server Cards (SEP-2127)](https://modelcontextprotocol.io/seps/2127-mcp-server-cards) ·
+  [Auth extensions](https://modelcontextprotocol.io/extensions/auth/overview) ·
+  [Client credentials](https://modelcontextprotocol.io/extensions/auth/oauth-client-credentials) ·
+  [Enterprise-managed auth](https://modelcontextprotocol.io/extensions/auth/enterprise-managed-authorization)
+- Extension specs: [ext-tasks](https://github.com/modelcontextprotocol/ext-tasks) ·
+  [ext-apps](https://github.com/modelcontextprotocol/ext-apps) ·
+  [ext-events](https://github.com/modelcontextprotocol/ext-events) ·
+  [ext-skills](https://github.com/modelcontextprotocol/ext-skills) ·
+  [ext-server-card](https://github.com/modelcontextprotocol/ext-server-card) ·
+  [ext-auth](https://github.com/modelcontextprotocol/ext-auth)
+- Registry: [About](https://modelcontextprotocol.io/registry/about) ·
+  [Quickstart](https://modelcontextprotocol.io/registry/quickstart) ·
+  [Package types](https://modelcontextprotocol.io/registry/package-types) ·
+  [Authentication](https://modelcontextprotocol.io/registry/authentication) ·
+  [Remote servers](https://modelcontextprotocol.io/registry/remote-servers)
 - Guides: [Intro](https://modelcontextprotocol.io/docs/2026-07-28/getting-started/intro) ·
   [Architecture](https://modelcontextprotocol.io/docs/2026-07-28/learn/architecture) ·
   [Security best practices](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices) ·
-  [Client best practices](https://modelcontextprotocol.io/docs/2026-07-28/develop/clients/client-best-practices)
+  [Client best practices](https://modelcontextprotocol.io/docs/2026-07-28/develop/clients/client-best-practices) ·
+  [Local server security](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/local-server-security) ·
+  [Authorization tutorial](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/authorization) ·
+  [Build with Agent Skills](https://modelcontextprotocol.io/docs/2026-07-28/develop/build-with-agent-skills) ·
+  [Inspector](https://modelcontextprotocol.io/docs/2026-07-28/tools/inspector) ·
+  [Inspector protocol eras](https://modelcontextprotocol.io/docs/2026-07-28/tools/inspector/protocol-eras)
+- Tutorials & SDKs: [SDK list (tiers)](https://modelcontextprotocol.io/docs/2026-07-28/sdk) · [Build a server](https://modelcontextprotocol.io/docs/2026-07-28/develop/build-server) ·
+  [Build a client](https://modelcontextprotocol.io/docs/2026-07-28/develop/build-client) · [Connect local servers](https://modelcontextprotocol.io/docs/2026-07-28/develop/connect-local-servers) ·
+  [Connect remote servers](https://modelcontextprotocol.io/docs/2026-07-28/develop/connect-remote-servers) · [Server concepts](https://modelcontextprotocol.io/docs/2026-07-28/learn/server-concepts) ·
+  [Client concepts](https://modelcontextprotocol.io/docs/2026-07-28/learn/client-concepts) · [Versioning](https://modelcontextprotocol.io/docs/2026-07-28/learn/versioning) · [Debugging](https://modelcontextprotocol.io/docs/2026-07-28/tools/debugging)
+- Inspector: [CLI](https://modelcontextprotocol.io/docs/2026-07-28/tools/inspector/cli) · [Web](https://modelcontextprotocol.io/docs/2026-07-28/tools/inspector/web) · [TUI](https://modelcontextprotocol.io/docs/2026-07-28/tools/inspector/tui) ·
+  [Authorization](https://modelcontextprotocol.io/docs/2026-07-28/tools/inspector/authorization) · [Configuration](https://modelcontextprotocol.io/docs/2026-07-28/tools/inspector/configuration) ·
+  [Recipes](https://modelcontextprotocol.io/docs/2026-07-28/tools/inspector/recipes) · [Load testing](https://modelcontextprotocol.io/docs/2026-07-28/tools/inspector/load-testing) · [Security](https://modelcontextprotocol.io/docs/2026-07-28/tools/inspector/security) ·
+  [mcpdo](https://modelcontextprotocol.io/docs/2026-07-28/tools/inspector/mcpdo)
+- Draft revision: [Changelog](https://modelcontextprotocol.io/specification/draft/changelog) · Registry [versioning](https://modelcontextprotocol.io/registry/versioning)
 - [Prior revision: 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25)
 
 > Every `modelcontextprotocol.io` page serves plain markdown at the same URL with a `.md` suffix.
@@ -3198,17 +4132,18 @@ Or invert it in tests — see [§23.1](#231-in-memory-preferred).
 
 ### Normative sources
 
-Prose can lag. When a detail matters, go to the source — clone the two repos and read them.
+Prose can lag. When a detail matters, go to the source — clone the repos and read them.
 
 | Source | What's authoritative in it |
 |---|---|
 | `modelcontextprotocol/schema/2026-07-28/schema.ts` | **The source of truth** for every message shape and error code. `schema.json` is generated from it. |
-| `modelcontextprotocol/seps/` | The design rationale: `2243` (HTTP headers), `2322` (MRTR), `2549` (cache TTL), `2567` (sessionless), `2575` (stateless), `2577` (deprecations), `2596` (feature lifecycle), `2663` (tasks extension) |
+| `modelcontextprotocol/seps/` | The design rationale: `2243` (HTTP headers), `2322` (MRTR), `2549` (cache TTL), `2567` (sessionless), `2575` (stateless), `2577` (deprecations), `2596` (feature lifecycle), `2663` (tasks extension); extensions: `990` (enterprise-managed auth), `1046` (client credentials), `2127` (server cards), `2640` (skills), `3415` (events) |
 | `python-sdk/src/mcp/server/mcpserver/` | `MCPServer` itself. `src/mcp/server/lowlevel/` is the low-level `Server`. There is **no** `fastmcp/` directory in v2. |
 
 ```bash
 git clone https://github.com/modelcontextprotocol/modelcontextprotocol
 git clone https://github.com/modelcontextprotocol/python-sdk
+for r in ext-events ext-skills ext-tasks ext-auth ext-server-card ext-apps; do git clone https://github.com/modelcontextprotocol/$r; done
 rg 'export const.*= -320' modelcontextprotocol/schema/2026-07-28/schema.ts   # error codes
 rg -A20 'interface CacheableResult' modelcontextprotocol/schema/2026-07-28/schema.ts
 ```
@@ -3303,6 +4238,15 @@ rg -A20 'interface CacheableResult' modelcontextprotocol/schema/2026-07-28/schem
 [Rust](https://github.com/modelcontextprotocol/rust-sdk) ·
 [Go](https://github.com/modelcontextprotocol/go-sdk) ·
 [Ruby](https://github.com/modelcontextprotocol/ruby-sdk)
+
+### Claude as a host
+
+- [Claude Code MCP docs](https://code.claude.com/docs/en/mcp) ·
+  [MCP tasks for server authors](https://code.claude.com/docs/en/mcp#mcp-tasks-for-server-authors) ·
+  [Elicitation](https://code.claude.com/docs/en/mcp#respond-to-mcp-elicitation-requests) ·
+  [Skills from MCP servers](https://code.claude.com/docs/en/mcp#use-skills-from-mcp-servers)
+- Connectors: [Support file uploads and downloads](https://claude.com/docs/connectors/building/files.md) ·
+  [File Uploads and Downloads extension (draft)](https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md)
 
 ### Tools
 

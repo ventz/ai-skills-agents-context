@@ -86,7 +86,7 @@ Long-form references to load into a session, or to read when building your own.
 | Guide | Size | Covers |
 |-------|------|--------|
 | [Creating Agent Skills](context/creating-a-new-skill/SKILL.md) | ~2,400 lines | The [agentskills.io](https://agentskills.io) open standard, Claude Code skill structure, YAML frontmatter fields, invocation control, string substitutions, dynamic context injection, progressive disclosure, security and cross-tool compatibility |
-| [MCP Development Guide](context/mcp/MCP.md) | ~3,300 lines | Python MCP servers and clients on protocol `2026-07-28` and the official SDK v2 (`MCPServer`): the stateless design, `server/discover`, Streamable HTTP and stdio transports, subscriptions, multi round-trip requests, caching hints, error codes, and a legacy appendix |
+| [MCP Development Guide](context/mcp/MCP.md) | ~4,250 lines | One file to point a coding agent at for any MCP work, opening with a task router. Python servers and clients on protocol `2026-07-28` and the official SDK v2 (`MCPServer`) or FastMCP: the stateless design, `server/discover`, Streamable HTTP and stdio, subscriptions, multi round-trip requests, caching, error codes; OAuth 2.1 plus the client-credentials and enterprise-managed (ID-JAG) auth extensions; the Tasks, Apps, Events, Skills and Server Cards extensions, and file uploads and downloads as Claude connectors ship them; how Claude Code behaves as a host (task polling, elicitation modes, MCP skills); the spec's security attack catalog; Registry publishing; testing; and a legacy appendix |
 
 ### Helper Scripts
 
